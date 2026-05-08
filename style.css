@@ -1,0 +1,22 @@
+/* Palette Button Shapes - Eduquity Style */
+.palette-btn {
+    height: 36px;
+    width: 44px;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    transition: all 0.2s;
+    border: 1px solid #cbd5e1;
+}
+
+.status-not-visited { background: white; color: #64748b; }
+.status-not-answered { background: #dc2626; color: white; border-radius: 4px 4px 1px 1px; }
+.status-answered { background: #16a34a; color: white; border-radius: 4px 4px 1px 1px; }
+.status-marked { background: #9333ea; color: white; border-radius: 99px; }
+.status-current { ring: 2px solid #3b82f6; border-color: #3b82f6; }
+
+/* Custom Scrollbar for the Palette */
+#palette::-webkit-scrollbar { width: 6px; }
+#palette::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
