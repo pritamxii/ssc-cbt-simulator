@@ -1,0 +1,644 @@
+```react
+import React, { useState, useRef, useEffect } from 'react';
+import { 
+  ChevronLeft, ChevronRight, CheckCircle, XCircle, Award, 
+  RotateCcw, Brain, Loader2, Key, FileText, UploadCloud, 
+  Trash2, File as FileIcon, Clock, User, Info, HelpCircle,
+  AlertTriangle
+} from 'lucide-react';
+
+export default function App() {
+  // App States
+  const [appState, setAppState] = useState('setup'); // 'setup' | 'generating' | 'exam' | 'results'
+  
+  // Setup States
+  const [sourceText, setSourceText] = useState('');
+  const [pdfFile, setPdfFile] = useState(null);
+  const [pdfName, setPdfName] = useState('');
+  const [questionCount, setQuestionCount] = useState(25);
+  const [timeLimit, setTimeLimit] = useState(30); // in minutes
+  const [difficulty, setDifficulty] = useState('Intermediate');
+  const [userApiKey, setUserApiKey] = useState(''); 
+  const [errorMsg, setErrorMsg] = useState('');
+  const fileInputRef = useRef(null);
+
+  // Exam States
+  const [questions, setQuestions] = useState([]);
+  const [currentQuestion, setCurrentQuestion] = useState(0);
+  const [answers, setAnswers] = useState({}); // { index: option }
+  const [markedForReview, setMarkedForReview] = useState({}); // { index: bool }
+  const [visited, setVisited] = useState({ 0: true }); // { index: bool } - SSC Pattern requirement
+  const [score, setScore] = useState(0);
+  const [timeLeft, setTimeLeft] = useState(0);
+
+  // Timer Logic
+  useEffect(() => {
+    let timer;
+    if (appState === 'exam' && timeLeft > 0) {
+      timer = setInterval(() => {
+        setTimeLeft(prev => prev - 1);
+      }, 1000);
+    } else if (timeLeft === 0 && appState === 'exam') {
+      handleSubmit();
+    }
+    return () => clearInterval(timer);
+  }, [timeLeft, appState]);
+
+  const formatTime = (seconds) => {
+    const hrs = Math.floor(seconds / 3600);
+    const mins = Math.floor((seconds % 3600) / 60);
+    const secs = seconds % 60;
+    if (hrs > 0) {
+      return `${hrs.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+    }
+    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  };
+
+  // --- FILE HANDLING ---
+  const handleFileUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file || file.type !== "application/pdf") {
+      setErrorMsg("Please upload a valid PDF file.");
+      return;
+    }
+    setErrorMsg("");
+    setPdfName(file.name);
+    const reader = new FileReader();
+    reader.onloadend = () => setPdfFile(reader.result.split(',')[1]);
+    reader.readAsDataURL(file);
+  };
+
+  // --- AI GENERATION ---
+  const generateQuestions = async () => {
+    if (!sourceText.trim() && !pdfFile) {
+      setErrorMsg("Provide text or a PDF first.");
+      return;
+    }
+    if (questionCount > 200 || questionCount < 1) {
+      setErrorMsg("Question count must be between 1 and 200.");
+      return;
+    }
+    
+    setAppState('generating');
+    setErrorMsg('');
+    
+    // Uses the provided API key or defaults to the environment's internal key if left blank
+    const apiKey = userApiKey.trim() || ""; 
+    
+    const promptText = `Generate exactly ${questionCount} multiple choice questions. 
+    Difficulty Level: ${difficulty}.
+    Source Material: ${sourceText || "See attached PDF"}`;
+
+    const payload = {
+      contents: [
+        { 
+          parts: [
+            { text: promptText }, 
+            ...(pdfFile ? [{ inlineData: { mimeType: "application/pdf", data: pdfFile }}] : [])
+          ] 
+        }
+      ],
+      systemInstruction: { 
+        parts: [{ text: `You are a professional examiner creating questions for an SSC/Eduquity pattern exam. Generate high-quality MCQs based ONLY on the provided text or PDF. 
+        Difficulty: ${difficulty}. Ensure exactly 4 options per question. Output strictly in JSON format matching the schema.` }] 
+      },
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: "OBJECT",
+          properties: {
+            questions: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                properties: {
+                  text: { type: "STRING", description: "The actual question" },
+                  options: { type: "ARRAY", items: { type: "STRING" }, description: "Exactly 4 options" },
+                  answer: { type: "STRING", description: "The correct option text exactly as it appears in the options array" }
+                },
+                required: ["text", "options", "answer"]
+              }
+            }
+          },
+          required: ["questions"]
+        }
+      }
+    };
+
+    const fetchWithRetry = async (url, options, retries = 5) => {
+      const delays = [1000, 2000, 4000, 8000, 16000];
+      for (let i = 0; i < retries; i++) {
+        try {
+          const response = await fetch(url, options);
+          if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+          return await response.json();
+        } catch (err) {
+          if (i === retries - 1) throw err;
+          await new Promise(resolve => setTimeout(resolve, delays[i]));
+        }
+      }
+    };
+
+    try {
+      const data = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      
+      const jsonText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!jsonText) throw new Error("Invalid response format");
+      
+      const parsed = JSON.parse(jsonText);
+      
+      if (!parsed.questions || parsed.questions.length === 0) {
+        throw new Error("No questions were generated.");
+      }
+
+      setQuestions(parsed.questions);
+      setTimeLeft(timeLimit * 60); 
+      setAnswers({});
+      setMarkedForReview({});
+      setVisited({ 0: true }); 
+      setCurrentQuestion(0);
+      setScore(0);
+      setAppState('exam');
+    } catch (err) {
+      console.error(err);
+      setErrorMsg(`Failed to generate questions. ${questionCount > 50 ? "Generating a large number of questions may exceed API token limits. Try a smaller number." : "Please check your API key and connection."}`);
+      setAppState('setup');
+    }
+  };
+
+  // --- EXAM NAVIGATION & LOGIC (SSC PATTERN) ---
+  const handleNav = (index) => {
+    setCurrentQuestion(index);
+    setVisited(prev => ({ ...prev, [index]: true }));
+  };
+
+  const handleOptionSelect = (option) => {
+    setAnswers({ ...answers, [currentQuestion]: option });
+  };
+
+  const clearResponse = () => {
+    const newAnswers = { ...answers };
+    delete newAnswers[currentQuestion];
+    setAnswers(newAnswers);
+  };
+
+  const markAndNext = () => {
+    setMarkedForReview({ ...markedForReview, [currentQuestion]: true });
+    if (currentQuestion < questions.length - 1) {
+       handleNav(currentQuestion + 1);
+    }
+  };
+
+  const saveAndNext = () => {
+    // Saving automatically unmarks it for review
+    if (markedForReview[currentQuestion]) {
+       const newMarked = {...markedForReview};
+       delete newMarked[currentQuestion];
+       setMarkedForReview(newMarked);
+    }
+    
+    if (currentQuestion < questions.length - 1) {
+       handleNav(currentQuestion + 1);
+    }
+  };
+
+  const handleSubmit = () => {
+    let s = 0;
+    questions.forEach((q, i) => { if (answers[i] === q.answer) s++; });
+    setScore(s);
+    setAppState('results');
+  };
+
+  // --- STATS CALCULATION ---
+  const getStats = () => {
+    let answered = 0;
+    let notAnswered = 0;
+    let notVisited = 0;
+    let marked = 0;
+    let answeredAndMarked = 0;
+
+    questions.forEach((_, i) => {
+      const hasAns = answers[i] !== undefined;
+      const isMarked = markedForReview[i];
+      const isVis = visited[i];
+
+      if (!isVis) notVisited++;
+      else if (hasAns && isMarked) answeredAndMarked++;
+      else if (hasAns && !isMarked) answered++;
+      else if (!hasAns && isMarked) marked++;
+      else if (!hasAns && !isMarked) notAnswered++;
+    });
+
+    return { answered, notAnswered, notVisited, marked, answeredAndMarked };
+  };
+
+  const stats = getStats();
+
+  // --- UI COMPONENTS ---
+
+  if (appState === 'setup') {
+    return (
+      <div className="min-h-screen bg-[url('https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?q=80&w=2564&auto=format&fit=crop')] bg-cover bg-fixed flex items-center justify-center p-4">
+        <div className="backdrop-blur-xl bg-white/90 border border-white/50 w-full max-w-4xl rounded-3xl shadow-2xl overflow-hidden">
+          <div className="bg-gradient-to-r from-blue-700 to-indigo-800 p-8 text-center text-white">
+            <h1 className="text-4xl font-black tracking-tight mb-2 flex justify-center items-center gap-3">
+               <Brain size={36} /> SSC CBT SIMULATOR
+            </h1>
+            <p className="text-blue-100 font-medium opacity-90 tracking-wide">Eduquity Pattern Examination Platform</p>
+          </div>
+          
+          <div className="p-8 grid grid-cols-1 md:grid-cols-2 gap-8">
+            <div className="space-y-4">
+              <label className="block text-sm font-bold text-gray-700 uppercase tracking-wider">Source Material</label>
+              
+              {errorMsg && (
+                <div className="bg-red-50 text-red-700 p-3 rounded-xl border border-red-200 text-sm font-semibold flex items-start gap-2 animate-pulse">
+                  <XCircle size={18} className="shrink-0 mt-0.5" /> <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <textarea 
+                className="w-full h-40 p-4 rounded-2xl border border-gray-200 bg-white/70 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 shadow-inner resize-none text-gray-800 placeholder-gray-400 transition-all outline-none"
+                placeholder="Paste notes, article, or syllabus here..."
+                value={sourceText}
+                onChange={(e) => setSourceText(e.target.value)}
+              />
+              <div className="flex items-center justify-center w-full relative">
+                <label className={`w-full flex flex-col items-center px-4 py-6 rounded-2xl border-2 border-dashed cursor-pointer transition-all ${pdfFile ? 'bg-blue-50 border-blue-400 text-blue-700' : 'bg-white/70 text-blue-600 border-blue-200 hover:bg-blue-50'}`}>
+                  {pdfFile ? <FileIcon size={32} /> : <UploadCloud size={32} />}
+                  <span className="mt-2 text-xs font-bold uppercase truncate max-w-[200px]">{pdfName || "Upload PDF Document"}</span>
+                  <input type="file" className="hidden" onChange={handleFileUpload} accept=".pdf" ref={fileInputRef} />
+                </label>
+                {pdfFile && (
+                  <button 
+                    onClick={(e) => { e.preventDefault(); setPdfFile(null); setPdfName(''); }}
+                    className="absolute top-2 right-2 text-red-500 hover:bg-red-100 p-2 rounded-full transition-colors"
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-5">
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2 uppercase tracking-wider">Difficulty</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {['Easy', 'Intermediate', 'Hard'].map(level => (
+                    <button 
+                      key={level}
+                      onClick={() => setDifficulty(level)}
+                      className={`py-2 rounded-xl text-xs font-bold transition-all ${difficulty === level ? 'bg-blue-600 text-white shadow-md' : 'bg-white/70 text-gray-700 hover:bg-white border border-gray-200 shadow-sm'}`}
+                    >
+                      {level}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-bold text-gray-700 mb-2 uppercase tracking-wider">Questions</label>
+                  <input 
+                    type="number"
+                    min="1"
+                    max="200"
+                    value={questionCount}
+                    onChange={(e) => setQuestionCount(Number(e.target.value))}
+                    className="w-full p-3 rounded-xl border border-gray-200 bg-white/70 focus:ring-2 focus:ring-blue-500 text-gray-800 font-medium outline-none"
+                  />
+                  {questionCount > 50 && (
+                    <p className="text-[10px] text-orange-600 mt-1 flex items-center gap-1 font-semibold leading-tight">
+                      <AlertTriangle size={10} /> May hit API token limits
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-sm font-bold text-gray-700 mb-2 uppercase tracking-wider">Time (Mins)</label>
+                  <input 
+                    type="number"
+                    min="1"
+                    max="300"
+                    value={timeLimit}
+                    onChange={(e) => setTimeLimit(Number(e.target.value))}
+                    className="w-full p-3 rounded-xl border border-gray-200 bg-white/70 focus:ring-2 focus:ring-blue-500 text-gray-800 font-medium outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2 uppercase flex items-center gap-2 tracking-wider">
+                   <Key size={14} /> API Key (Optional)
+                </label>
+                <input 
+                  type="password"
+                  className="w-full p-3 rounded-xl border border-gray-200 bg-white/70 focus:ring-2 focus:ring-blue-500 text-gray-800 outline-none"
+                  placeholder="System key used if empty"
+                  value={userApiKey}
+                  onChange={(e) => setUserApiKey(e.target.value)}
+                />
+              </div>
+
+              <button 
+                onClick={generateQuestions}
+                className="w-full py-4 mt-2 bg-gradient-to-r from-blue-600 to-indigo-700 hover:from-blue-700 hover:to-indigo-800 text-white rounded-2xl font-bold text-lg shadow-xl shadow-blue-200 transition-all transform hover:-translate-y-1 flex items-center justify-center gap-2"
+              >
+                Start Examination <ChevronRight size={20} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (appState === 'generating') {
+    return (
+      <div className="min-h-screen bg-[#1e293b] flex flex-col items-center justify-center text-white">
+        <Loader2 size={60} className="animate-spin text-blue-400 mb-6" />
+        <p className="text-xl font-medium tracking-widest animate-pulse">GENERATING TEST PAPER...</p>
+        <p className="text-sm text-slate-400 mt-4 max-w-md text-center">Creating {questionCount} questions based on your material. This may take a moment depending on the volume.</p>
+      </div>
+    );
+  }
+
+  if (appState === 'exam') {
+    return (
+      <div className="min-h-screen bg-gray-200 flex flex-col font-sans select-none overflow-hidden h-screen">
+        
+        {/* SSC Pattern Top Header */}
+        <header className="bg-white h-16 flex items-center justify-between border-b-4 border-blue-700 shrink-0 shadow-sm relative z-20">
+          <div className="px-4 sm:px-6 font-black text-xl sm:text-2xl text-blue-800 tracking-wider">
+            EDU<span className="text-gray-700">QUITY</span> <span className="text-sm font-bold text-gray-500 ml-2 hidden sm:inline">| ASSESSMENT PORTAL</span>
+          </div>
+          
+          <div className="flex h-full">
+            <div className="hidden sm:flex flex-col justify-center px-6 border-l border-gray-200 bg-gray-50">
+               <span className="text-xs text-gray-500 font-bold">Time Left:</span>
+               <span className="font-mono text-xl font-bold text-red-600">{formatTime(timeLeft)}</span>
+            </div>
+            
+            <div className="flex items-center px-4 border-l border-gray-200 bg-[#e2f0fb]">
+              <div className="w-10 h-10 bg-white border-2 border-gray-300 rounded overflow-hidden mr-3 flex items-center justify-center shrink-0">
+                <User size={28} className="text-gray-400 mt-2" />
+              </div>
+              <div className="text-left hidden sm:block">
+                <p className="text-xs font-bold text-gray-800 uppercase leading-tight">CANDIDATE_NAME</p>
+                <p className="text-[10px] text-gray-600 uppercase font-semibold">Subject: General Test</p>
+              </div>
+            </div>
+          </div>
+        </header>
+
+        <div className="flex flex-1 overflow-hidden">
+          
+          {/* Main Question Area */}
+          <main className="flex-1 flex flex-col bg-white h-full border-r border-gray-300">
+            
+            {/* Subject Tabs - Typical SSC pattern */}
+            <div className="bg-[#4aa0e6] px-2 pt-2 flex gap-1 shrink-0">
+               <div className="bg-white text-blue-800 font-bold text-sm px-4 py-2 rounded-t-md">
+                 General Section
+               </div>
+            </div>
+
+            {/* Question Header */}
+            <div className="px-4 py-2 bg-gray-100 border-b border-gray-300 flex justify-between items-center shrink-0">
+              <span className="text-base font-bold text-gray-800">Question No. {currentQuestion + 1}</span>
+              
+              <div className="flex gap-4 items-center">
+                <div className="sm:hidden font-mono text-base font-bold text-red-600 bg-red-50 px-2 py-0.5 rounded border border-red-200">
+                  {formatTime(timeLeft)}
+                </div>
+                <Info size={20} className="text-[#4aa0e6] cursor-pointer hover:opacity-80" title="Instructions" />
+              </div>
+            </div>
+
+            {/* Question Content */}
+            <div className="p-4 sm:p-6 flex-1 overflow-y-auto">
+              <div className="max-w-4xl">
+                <p className="text-base sm:text-lg text-gray-900 mb-8 font-semibold leading-relaxed border-b border-gray-100 pb-4 whitespace-pre-wrap">
+                  {questions[currentQuestion]?.text}
+                </p>
+
+                <div className="space-y-3">
+                  {questions[currentQuestion]?.options.map((opt, i) => (
+                    <label 
+                      key={i} 
+                      className={`flex items-start p-3 cursor-pointer transition-all rounded-lg border hover:border-blue-300 ${answers[currentQuestion] === opt ? 'bg-blue-50 border-blue-400 shadow-sm' : 'border-transparent'}`}
+                    >
+                      <input 
+                        type="radio" 
+                        name={`q-opt-${currentQuestion}`} 
+                        className="mt-1 w-4 h-4 text-blue-600 cursor-pointer"
+                        checked={answers[currentQuestion] === opt}
+                        onChange={() => handleOptionSelect(opt)}
+                      />
+                      <span className="text-sm sm:text-base text-gray-800 ml-3 font-medium leading-tight pt-0.5">{opt}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Bottom Controls - SSC Layout */}
+            <footer className="bg-white border-t border-gray-300 p-3 sm:p-4 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 shrink-0 shadow-[0_-2px_10px_rgba(0,0,0,0.05)] z-10">
+              <div className="flex gap-2 sm:gap-3 w-full sm:w-auto">
+                <button 
+                  onClick={markAndNext}
+                  className="flex-1 sm:flex-none px-3 sm:px-5 py-2 border border-gray-400 bg-white text-gray-800 rounded font-bold text-xs sm:text-sm hover:bg-gray-100 transition-colors whitespace-nowrap"
+                >
+                  Mark for Review & Next
+                </button>
+                <button 
+                  onClick={clearResponse}
+                  className="flex-1 sm:flex-none px-3 sm:px-5 py-2 border border-gray-400 bg-white text-gray-800 rounded font-bold text-xs sm:text-sm hover:bg-gray-100 transition-colors whitespace-nowrap"
+                >
+                  Clear Response
+                </button>
+              </div>
+              
+              <div className="flex gap-2 sm:gap-3 w-full sm:w-auto mt-2 sm:mt-0">
+                <button 
+                  onClick={() => handleNav(Math.max(0, currentQuestion - 1))}
+                  disabled={currentQuestion === 0}
+                  className={`flex-1 sm:flex-none px-4 sm:px-6 py-2 border font-bold rounded text-xs sm:text-sm transition-colors ${currentQuestion === 0 ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed' : 'bg-gray-200 text-gray-800 border-gray-400 hover:bg-gray-300'}`}
+                >
+                  Previous
+                </button>
+                <button 
+                  onClick={saveAndNext}
+                  className="flex-1 sm:flex-none px-6 sm:px-8 py-2 bg-[#2eaa31] border border-[#238b25] text-white font-bold rounded text-xs sm:text-sm hover:bg-green-700 transition-colors whitespace-nowrap"
+                >
+                  Save & Next
+                </button>
+              </div>
+            </footer>
+          </main>
+
+          {/* Right Palette Area - SSC Eduquity Pattern */}
+          <aside className="w-[320px] bg-[#e2f0fb] flex flex-col hidden xl:flex shrink-0 z-10">
+            
+            {/* Candidate Photo Block */}
+            <div className="bg-white p-2 border-b border-gray-300 flex items-center justify-center h-[140px] shrink-0 shadow-sm">
+               <div className="w-[100px] h-[120px] bg-gray-100 border border-gray-300 flex flex-col items-center justify-center text-gray-400">
+                  <User size={40} className="mb-2" />
+                  <span className="text-[10px] font-bold">PROFILE</span>
+               </div>
+            </div>
+
+            {/* Color Legend */}
+            <div className="bg-white p-3 border-b border-gray-300 shrink-0">
+               <div className="grid grid-cols-2 gap-x-1 gap-y-3 text-[11px] font-bold text-gray-700">
+                  <div className="flex items-center gap-2">
+                     <div className="w-7 h-7 bg-[#2eaa31] rounded-t-md rounded-b-sm text-white flex items-center justify-center font-bold text-[12px] shadow-sm">{stats.answered}</div> Answered
+                  </div>
+                  <div className="flex items-center gap-2">
+                     <div className="w-7 h-7 bg-[#dc2626] rounded-t-md rounded-b-sm text-white flex items-center justify-center font-bold text-[12px] shadow-sm">{stats.notAnswered}</div> Not Answered
+                  </div>
+                  <div className="flex items-center gap-2">
+                     <div className="w-7 h-7 bg-white border border-gray-300 rounded text-gray-500 flex items-center justify-center font-bold text-[12px]">{stats.notVisited}</div> Not Visited
+                  </div>
+                  <div className="flex items-center gap-2">
+                     <div className="w-7 h-7 bg-[#9333ea] rounded-full text-white flex items-center justify-center font-bold text-[12px] shadow-sm">{stats.marked}</div> Marked for Review
+                  </div>
+                  <div className="flex items-start gap-2 col-span-2 mt-1">
+                     <div className="w-7 h-7 bg-[#9333ea] rounded-full relative shrink-0 shadow-sm flex items-center justify-center text-white font-bold text-[12px]">
+                        {stats.answeredAndMarked}
+                        <div className="w-2.5 h-2.5 bg-[#2eaa31] rounded-full absolute bottom-0 right-0 border border-white"></div>
+                     </div> 
+                     <span className="leading-tight">Answered & Marked for Review (considered for evaluation)</span>
+                  </div>
+               </div>
+            </div>
+
+            {/* Question Palette Header */}
+            <div className="bg-[#4aa0e6] text-white font-bold text-sm px-3 py-2 shrink-0">
+              General Section
+            </div>
+
+            {/* Question Palette Grid */}
+            <div className="p-3 bg-[#e2f0fb] flex-1 overflow-y-auto">
+              <h3 className="text-xs font-bold text-gray-700 mb-3">Choose a Question</h3>
+              <div className="grid grid-cols-5 gap-2">
+                {questions.map((_, i) => {
+                  const isAnswered = answers[i] !== undefined;
+                  const isMarked = markedForReview[i];
+                  const isVis = visited[i];
+                  
+                  // SSC Style Status Application
+                  let statusClass = "bg-white border-gray-300 text-gray-700 rounded"; // Not Visited default
+                  
+                  if (isVis && !isAnswered && !isMarked) {
+                     statusClass = "bg-[#dc2626] border-[#dc2626] text-white rounded-t-md rounded-b-sm"; // Not Answered
+                  } else if (isAnswered && !isMarked) {
+                     statusClass = "bg-[#2eaa31] border-[#2eaa31] text-white rounded-t-md rounded-b-sm"; // Answered
+                  } else if (!isAnswered && isMarked) {
+                     statusClass = "bg-[#9333ea] border-[#9333ea] text-white rounded-full"; // Marked
+                  } else if (isAnswered && isMarked) {
+                     // Answered & Marked
+                     statusClass = "bg-[#9333ea] border-[#9333ea] text-white rounded-full relative after:content-[''] after:w-2.5 after:h-2.5 after:bg-[#2eaa31] after:absolute after:bottom-0 after:right-0 after:rounded-full after:border after:border-white"; 
+                  }
+
+                  // Selection Highlight
+                  if (currentQuestion === i) {
+                     statusClass += " ring-2 ring-blue-500 ring-offset-1";
+                  }
+                  
+                  return (
+                    <button 
+                      key={i}
+                      onClick={() => handleNav(i)}
+                      className={`h-9 w-11 border text-sm font-bold flex items-center justify-center transition-all shadow-sm ${statusClass}`}
+                    >
+                      {i + 1}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Final Submit Button */}
+            <div className="p-3 border-t border-gray-300 bg-[#e2f0fb] shrink-0">
+              <button 
+                onClick={handleSubmit}
+                className="w-full py-3 bg-white text-gray-800 border-2 border-gray-400 font-bold rounded text-sm hover:bg-gray-100 transition-colors shadow-sm"
+              >
+                Submit Examination
+              </button>
+            </div>
+          </aside>
+          
+          {/* Mobile Submit Button */}
+          <div className="xl:hidden absolute bottom-24 right-4 z-30">
+             <button 
+                onClick={handleSubmit}
+                className="px-6 py-3 bg-[#4aa0e6] text-white font-black rounded-full text-sm shadow-xl border-2 border-white hover:bg-blue-600 transition-colors"
+              >
+                Submit Test
+              </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (appState === 'results') {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+        <div className="bg-white max-w-2xl w-full rounded-2xl shadow-2xl p-8 sm:p-12 text-center border border-gray-200">
+          <div className="inline-block p-4 bg-green-50 text-green-600 rounded-full mb-6 ring-4 ring-green-100">
+            <CheckCircle size={64} />
+          </div>
+          <h2 className="text-3xl font-black text-gray-800 mb-2">Examination Completed</h2>
+          <p className="text-gray-500 mb-8 font-medium">Eduquity Pattern CBT Assessment</p>
+          
+          <div className="grid grid-cols-2 gap-4 mb-8">
+            <div className="p-6 bg-[#4aa0e6] text-white rounded-xl shadow-md border border-blue-400">
+              <p className="text-sm opacity-90 uppercase tracking-wider font-bold mb-1">Percentage</p>
+              <p className="text-4xl sm:text-5xl font-black">{Math.round((score / questions.length) * 100)}%</p>
+            </div>
+            <div className="p-6 bg-slate-800 text-white rounded-xl shadow-md border border-slate-700">
+              <p className="text-sm opacity-90 uppercase tracking-wider font-bold mb-1">Score</p>
+              <p className="text-4xl sm:text-5xl font-black">{score}<span className="text-2xl text-slate-400">/{questions.length}</span></p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-8 text-sm font-semibold text-gray-700">
+             <div className="bg-green-50 p-3 rounded-lg border border-green-100">
+               <span className="text-green-600 font-bold block text-2xl">{score}</span> Correct
+             </div>
+             <div className="bg-red-50 p-3 rounded-lg border border-red-100">
+               <span className="text-red-600 font-bold block text-2xl">{Object.keys(answers).length - score}</span> Incorrect
+             </div>
+             <div className="bg-gray-100 p-3 rounded-lg border border-gray-200">
+               <span className="text-gray-600 font-bold block text-2xl">{stats.notAnswered}</span> Unanswered
+             </div>
+             <div className="bg-purple-50 p-3 rounded-lg border border-purple-100">
+               <span className="text-purple-600 font-bold block text-2xl">{stats.marked + stats.answeredAndMarked}</span> Marked
+             </div>
+          </div>
+
+          <button 
+            onClick={() => {
+              setAppState('setup');
+              setQuestions([]);
+              setPdfFile(null);
+              setPdfName('');
+              setSourceText('');
+            }}
+            className="w-full py-4 bg-gray-800 text-white rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-gray-900 transition-colors shadow-lg shadow-gray-200"
+          >
+            <RotateCcw size={20} /> Create New Assessment
+          </button>
+        </div>
+      </div>
+    );
+  }
+}
+
+```
